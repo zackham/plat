@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from "react"
 import type { AnyNode, ImageNode, TextNode, LinkNode } from "../types"
 import type { PlatNodeType } from "../nodeTypes"
 import { MeasureContent } from "./MeasureNode"
@@ -8,23 +9,103 @@ export interface NodeContentProps {
   readOnly: boolean
 }
 
+// Cap synthetic backing dimensions so huge images cannot bloat GPU memory when
+// an engine falls back to painting the img into its own layer.
+export const MAX_IMAGE_BACKING_EDGE = 4096
+
+export function imageBackingSize(
+  naturalW: number,
+  naturalH: number,
+  boxW: number,
+  boxH: number,
+): { w: number; h: number } | null {
+  if (
+    !Number.isFinite(naturalW) ||
+    !Number.isFinite(naturalH) ||
+    naturalW <= 0 ||
+    naturalH <= 0 ||
+    !Number.isFinite(boxW) ||
+    !Number.isFinite(boxH) ||
+    boxW <= 0 ||
+    boxH <= 0
+  ) {
+    return null
+  }
+  if (naturalW <= boxW && naturalH <= boxH) return null
+  const maxEdge = Math.max(naturalW, naturalH)
+  const cap = maxEdge > MAX_IMAGE_BACKING_EDGE ? MAX_IMAGE_BACKING_EDGE / maxEdge : 1
+  const w = Math.max(boxW, Math.round(naturalW * cap))
+  const h = Math.max(boxH, Math.round(naturalH * cap))
+  if (w <= boxW && h <= boxH) return null
+  return { w, h }
+}
+
 function ImageContent({ node }: NodeContentProps) {
   const n = node as ImageNode
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const [nat, setNat] = useState<{ src: string; w: number; h: number } | null>(null)
+
+  const recordNat = (src: string, w: number, h: number) => {
+    if (w > 0 && h > 0) {
+      setNat((prev) =>
+        prev && prev.src === src && prev.w === w && prev.h === h ? prev : { src, w, h },
+      )
+    }
+  }
+
+  // Pick up cached images whose load completed before mount, and drop stale
+  // dimensions whenever src changes.
+  useLayoutEffect(() => {
+    const el = imgRef.current
+    if (el && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
+      recordNat(n.src, el.naturalWidth, el.naturalHeight)
+    } else {
+      setNat((prev) => (prev && prev.src === n.src ? prev : null))
+    }
+  }, [n.src])
+
+  const activeNat = nat && nat.src === n.src ? nat : null
+  const backing = activeNat ? imageBackingSize(activeNat.w, activeNat.h, n.w, n.h) : null
+
+  // WebKit's GraphicsLayerCA disables root-relative contentsScale under CSS
+  // transform: scale(z), so images painted into the world layer rasterize at
+  // 1x node-box size and blur when zoomed in. Keeping <img> free of box
+  // decorations + promoting it via translateZ(0) hits WebKit's direct-image
+  // CALayer path (raw full-res CGImage); sizing <img> to its native backing
+  // box and scaling down covers non-direct fallbacks (SVG / EXIF-rotated).
   return (
-    <img
-      src={n.src}
-      alt={n.name ?? ""}
-      draggable={false}
+    <div
       style={{
         width: "100%",
         height: "100%",
-        objectFit: "fill",
-        pointerEvents: "none",
-        userSelect: "none",
-        display: "block",
+        overflow: "hidden",
         borderRadius: 2,
+        isolation: "isolate",
+        pointerEvents: "none",
       }}
-    />
+    >
+      <img
+        ref={imgRef}
+        src={n.src}
+        alt={n.name ?? ""}
+        draggable={false}
+        onLoad={(e) => recordNat(n.src, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)}
+        style={{
+          width: backing ? backing.w : "100%",
+          height: backing ? backing.h : "100%",
+          maxWidth: "none",
+          maxHeight: "none",
+          objectFit: "fill",
+          transformOrigin: "0 0",
+          transform: backing
+            ? `scale(${n.w / backing.w}, ${n.h / backing.h}) translateZ(0)`
+            : "translateZ(0)",
+          pointerEvents: "none",
+          userSelect: "none",
+          display: "block",
+        }}
+      />
+    </div>
   )
 }
 
